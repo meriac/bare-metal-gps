@@ -1,0 +1,6 @@
+/.vscode
+/*.csv
+__pycache__
+/output/
+/recording/survey/
+.DS_Store

@@ -1,0 +1,8 @@
+# gnss-acq dependencies: pip install -r requirements.txt   (Python >= 3.11)
+# Minimum versions are those of the features used; tested with numpy 2.5.4,
+# scipy 1.18.1, matplotlib 3.11.2, Pillow 13.0.0 and pytest 9.2.0 on Python 3.14.
+numpy>=1.21          # complex64 arrays, numpy.typing.NDArray
+scipy>=1.4           # scipy.fft with workers=-1
+matplotlib>=3.5      # matplotlib.colormaps (viridis) and the bundled DejaVu font
+pillow>=8.0          # writing the BMP pictures, text with anchors
+pytest>=7.0          # only for the tests in tests/

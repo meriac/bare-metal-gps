@@ -1,0 +1,12 @@
+# Optional GPU acceleration for gnss-acq: pip install -r requirements-gpu.txt
+# gnss-acq detects PyTorch at start-up and uses an NVIDIA (CUDA) or Apple silicon (MPS)
+# GPU for acquisition, the pictures and the tracking correlations; without PyTorch or
+# without a GPU it runs the numpy/scipy CPU path.
+# Tested with torch 2.15.0 and Python 3.14 on macOS 27 (Apple M3 Max, MPS) and on
+# Ubuntu 26.04 (NVIDIA RTX 4090, torch 2.15.0+cu132), and with Python 3.12 on a Jetson
+# Orin Nano Super (JetPack 7.2.1, torch 2.15.0+cu132 from the pytorch.org cu132 index);
+# older versions are untested.
+# On Linux, install the CUDA build of PyTorch that matches the NVIDIA driver (see the
+# selector on pytorch.org).
+-r requirements.txt
+torch>=2.15          # torch.fft on cuda/mps, torch.compile

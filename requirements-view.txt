@@ -1,0 +1,9 @@
+# Optional live view window for gnss-acq ([output] live_view = true):
+#   pip install -r requirements-view.txt
+# Without it (or without a display) gnss-acq runs as usual and says why there is no window.
+# Tested with pygame-ce 2.5.8 (SDL 2.32.10) on macOS 27 (Apple M3 Max, Metal) and
+# Python 3.14; wheels exist for macOS, Linux and Windows. pygame-ce still calls the
+# classes used (pygame.Window, pygame._sdl2.video) experimental: a later version may
+# change them.
+-r requirements.txt
+pygame-ce>=2.5       # pygame.Window (allow_high_dpi), SDL renderer with vsync, streaming texture
