@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# Copyright 2026 Milosch Meriac <milosch@meriac.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+#
+# Command-line tool: finds GPS satellites in an RTL-SDR recording, one superframe at a time;
+# writes detections.csv and BMP pictures and/or shows them in a live view window.
+
+"""gnss-acq - watch a GPS receiver acquire satellites, one superframe at a time.
+
+For every superframe (default: 50 consecutive 1 ms code periods) and every PRN:
+  1. downmix the samples with 141 complex waveforms (-7..+7 kHz in 100 Hz steps),
+  2. correlate each 1 ms frame with the PRN code using FFTs,
+  3. add the 50 frame powers up (superframe) to average down the noise,
+  4. find the peak -> Doppler shift and code phase, decide "detected" or not,
+  5. track every detected satellite millisecond by millisecond (gnss_acq/tracking.py):
+     latch onto its Doppler and code phase, follow the code (early/prompt/late) and the
+     carrier (FLL, then Costas PLL) -> tracked Doppler to a fraction of a Hz, and the
+     prompt vectors for the IQ window and the data-bit sweep; in the data bits the
+     subframe preamble is found (gnss_acq/navigation.py) and highlighted in the sweep,
+  6. write one line per PRN to detections.csv and, per superframe, one picture with all
+     PRNs stacked as stripes (superframe_xxxxxx.bmp), both into a subdirectory named after
+     the recording: output/<recording file name without extension>/.
+
+With `live_view = true` the newest picture is also shown in a window while the run goes on
+(gnss_acq/live_view.py, pygame-ce; processing never waits for it). With
+every_nth_superframe = N only every N-th superframe is read and computed: a fast
+time-lapse of large files.
+
+The samples come from a recording or, with `source = rtl_tcp`, live from an RTL-SDR stick
+(gnss_acq/iq_live.py).
+
+Steps 1-4 run on a GPU when PyTorch finds one (NVIDIA CUDA or Apple MPS), otherwise with
+numpy/scipy on the CPU; the results are the same (see gnss_acq/correlator_gpu.py). In step
+5 the correlations run on that GPU too (gnss_acq/tracking_gpu.py), the loops always on the
+CPU. Tracking needs the signal without long gaps, so it is off with
+every_nth_superframe > 1.
+
+See README.md for usage examples and docs/architecture.md for the data flow.
+"""
+
+import argparse
+import csv
+import time
+from pathlib import Path
+
+import numpy as np
+
+from gnss_acq.bitmap import Receiver, SuperframeImage, time_stamp_text
+from gnss_acq.config import ALL_GPS_PRNS, load_config
+from gnss_acq.correlator import Correlator, search_all_prns
+from gnss_acq.doppler_mixer import DopplerMixer
+from gnss_acq.gps_ca_code import CHIP_RATE_HZ
+from gnss_acq.bitmap_gpu import GpuSuperframeImage
+from gnss_acq.correlator_gpu import GpuCorrelator, detect_gpu
+from gnss_acq.iq_file import IqFile, recording_start_utc
+from gnss_acq.iq_live import LiveInputError, RtlTcpStream
+from gnss_acq.live_view import open_live_view
+from gnss_acq.navigation import START_SPREAD_MS, SubframeSync
+from gnss_acq.tracking import Tracker
+from gnss_acq.tracking_gpu import GpuBlockCorrelator
+
+# Length of one C/A code period. Everything is organized around this.
+CODE_PERIOD_S = 1e-3
+
+
+def parse_arguments():
+    """All settings live in the config file; the command line only picks which file."""
+    parser = argparse.ArgumentParser(
+        description="Brute-force GPS L1 C/A acquisition on an RTL-SDR IQ recording. "
+                    "All settings are read from the config file.")
+    parser.add_argument("-c", "--config", default="gnss_acq.conf",
+                        help="config file (default: gnss_acq.conf)")
+    return parser.parse_args()
+
+
+def create_correlator(device, mixer, prns, config, samples_per_frame):
+    """The GPU version when detect_gpu() found a GPU, else the numpy/scipy CPU version.
+    Both have the same methods and give the same results."""
+    if device is None:
+        return Correlator(mixer, prns, config.sample_rate_hz, samples_per_frame)
+    return GpuCorrelator(mixer, prns, config.sample_rate_hz, samples_per_frame, device)
+
+
+def clock_start_utc(config, stream):
+    """When sample 0 of the signal was received, in UTC, for the time stamps in the pictures
+    (`[output] time_stamp`): the time in the recording's file name, or live the computer's
+    clock when the first sample came (RtlTcpStream.start_utc). None = no time stamps
+    (switched off, or no date and time in the file name)."""
+    if not config.time_stamp:
+        return None
+    if stream is not None:
+        return stream.start_utc
+    return recording_start_utc(config.file)
+
+
+def create_tracker(device, prns, config, samples_per_frame):
+    """Tracking channels for `prns`. With a GPU their correlations run there (the loops
+    always run on the CPU); if that cannot be set up, or fails later, numpy does them.
+    returns: (Tracker, where the correlations run, for the "Tracking" line)"""
+    gpu, where = None, "the CPU"
+    if device is not None:
+        try:
+            gpu, where = GpuBlockCorrelator(prns, samples_per_frame, device), device
+        except Exception as error:
+            where = f"the CPU (GPU failed: {type(error).__name__}: {error})"
+    tracker = Tracker(prns, config.sample_rate_hz, samples_per_frame,
+                      config.intermediate_freq_hz, gpu)
+    return tracker, where
+
+
+def auto_detect_prns(config, block, where, mixer, samples_per_frame, device) -> list[int]:
+    """prns = auto: search all 32 PRNs in `block` (the first `prns_auto_search_s` of the run)
+    and keep the ones whose SNR reaches `prns_auto_min_snr_db`. The result is printed before
+    anything else starts, so you see which satellites the run will show."""
+    print(f"Auto PRNs : searching all 32 PRNs in {where} "
+          f"({len(block)} frames summed, keep SNR >= {config.prns_auto_min_snr_db:g} dB) ...",
+          flush=True)
+
+    all_prns = create_correlator(device, mixer, ALL_GPS_PRNS, config, samples_per_frame)
+    results = search_all_prns(block, all_prns)
+    found = [(prn, snr, peak) for prn, snr, peak in results if snr >= config.prns_auto_min_snr_db]
+    rejected = [(prn, snr) for prn, snr, _ in results if snr < config.prns_auto_min_snr_db]
+    for prn, snr, peak in found:
+        print(f"            G{prn:02d}  SNR {snr:5.1f} dB   Doppler {peak.doppler_hz:+6.0f} Hz   "
+              f"code phase {peak.code_phase_chips:7.2f} chips", flush=True)
+    if rejected:
+        prn, snr = max(rejected, key=lambda item: item[1])
+        print(f"            strongest rejected: G{prn:02d} at {snr:.1f} dB", flush=True)
+    if not found:
+        raise SystemExit("No satellite reached the SNR threshold; list PRNs in [search] prns.")
+    return [prn for prn, _, _ in found]          # in PRN order
+
+
+def main():
+    args = parse_arguments()
+    config = load_config(args.config)
+
+    # --- Signal geometry -------------------------------------------------------------
+    samples_per_frame = round(config.sample_rate_hz * CODE_PERIOD_S)      # 2048
+    samples_per_superframe = samples_per_frame * config.frames_per_superframe
+    superframe_s = config.frames_per_superframe * CODE_PERIOD_S
+    n_search_frames = round(config.prns_auto_search_s / CODE_PERIOD_S)   # for prns = auto
+
+    # --- Where the samples come from: a recording, or an RTL-SDR live ----------------
+    # Both deliver the same thing: `blocks` yields (index, time_s, block) per superframe,
+    # block [receivers, frames, n] (two receivers only in a two-channel recording), and
+    # `search_block()` returns the first receiver's frames for the automatic PRN search.
+    stream = None
+    if config.source == "file":
+        if not Path(config.file).is_file():
+            # Most likely the name of an own recording was mistyped: say where to look.
+            raise SystemExit(f"Recording not found: {config.file}\n"
+                             f"Check `file` in {args.config}. How to make a recording: "
+                             f"README.md, \"Make your own recording\".")
+        iq_file = IqFile(config.file, config.sample_format, config.sample_rate_hz,
+                         config.channels)
+        indices = iq_file.superframe_range(config.start_s, config.duration_s,
+                                           samples_per_superframe, config.every_nth_superframe)
+        blocks = iq_file.superframes(indices, config.frames_per_superframe, samples_per_frame)
+        n_superframes = len(indices)
+        name = Path(config.file).stem              # output/<recording name>/
+        search_where = (f"t = {config.start_s:.1f}-"
+                        f"{config.start_s + config.prns_auto_search_s:.1f} s")
+
+        def search_block():
+            first_sample = round(config.start_s * config.sample_rate_hz)
+            samples = iq_file.read(first_sample, n_search_frames * samples_per_frame)
+            return samples.reshape(n_search_frames, samples_per_frame)
+
+        two = ", 2 receivers: 1 green, 2 magenta" if config.channels == 2 else ""
+        print(f"Recording : {config.file} ({iq_file.duration_s:.4g} s, {config.sample_format}, "
+              f"{config.sample_rate_hz / 1e6:g} MS/s{two})")
+    else:
+        try:
+            stream = RtlTcpStream(config.rtl_address, config.sample_rate_hz,
+                                  config.rtl_center_freq_hz, config.rtl_gain_db,
+                                  config.rtl_bias_tee, config.rtl_ppm, config.rtl_start,
+                                  config.rtl_record_file, samples_per_superframe,
+                                  config.every_nth_superframe)
+        except LiveInputError as error:
+            raise SystemExit(f"Live input: {error}")
+        blocks = stream.superframes(config.frames_per_superframe, samples_per_frame,
+                                    config.duration_s)
+        n_superframes = (int(config.duration_s / superframe_s) // config.every_nth_superframe
+                         if config.duration_s > 0 else None)        # None: until stopped
+        name = time.strftime("live_%Y-%m-%d_%H-%M-%S")              # output/live_<time>/
+        search_where = f"the first {config.prns_auto_search_s:g} s received"
+
+        def search_block():
+            return stream.read_frames(n_search_frames, samples_per_frame)
+
+        print(f"Live      : {stream.description}")
+        if config.rtl_record_file:
+            print(f"Recording : saving the samples to {config.rtl_record_file}")
+
+    try:
+        run(config, blocks, n_superframes, search_block, search_where, name, stream,
+            samples_per_frame)
+    except LiveInputError as error:
+        raise SystemExit(f"Live input: {error}")
+    finally:
+        if stream is not None:
+            stream.close()                 # also stops rtl_tcp if we started it
+
+
+def run(config, blocks, n_superframes, search_block, search_where, name, stream,
+        samples_per_frame):
+    """Set everything up (search bank, PRNs, correlator, picture, window) and process the
+    superframes that `blocks` delivers. `stream` is the live input, or None for a recording."""
+    superframe_s = config.frames_per_superframe * CODE_PERIOD_S
+    mixer = DopplerMixer(config.doppler_min_hz, config.doppler_max_hz, config.doppler_step_hz,
+                         config.sample_rate_hz, samples_per_frame, config.intermediate_freq_hz)
+    print(f"Search    : {mixer.n_bins} Doppler bins "
+          f"({config.doppler_min_hz:+.0f}..{config.doppler_max_hz:+.0f} Hz, "
+          f"step {config.doppler_step_hz:g} Hz) x {samples_per_frame} code phases")
+    nth = config.every_nth_superframe
+    skipping = f", only every {nth}-th ({nth}x time-lapse)" if nth > 1 else ""
+    how_many = f"{n_superframes:,} superframes" if n_superframes is not None else "until stopped"
+    print(f"Superframe: {config.frames_per_superframe} frames = {superframe_s * 1e3:g} ms"
+          f"{skipping}, {how_many}", flush=True)
+    # GPU if PyTorch finds one, else numpy/scipy (GNSS_ACQ_DEVICE=cpu|cuda|mps overrides).
+    device, compute = detect_gpu()
+    print(f"Compute   : {compute}", flush=True)
+    if config.prns is None:                                   # prns = auto
+        config.prns = auto_detect_prns(config, search_block(), search_where, mixer,
+                                       samples_per_frame, device)
+    print(f"PRNs      : {', '.join(str(prn) for prn in config.prns)}", flush=True)
+    correlator = create_correlator(device, mixer, config.prns, config, samples_per_frame)
+    # Tracking follows each satellite from millisecond to millisecond, so it needs every
+    # superframe; a time-lapse jumps over the signal in between.
+    trackers = []                          # one per receiver; none: tracking is off
+    if nth == 1:
+        for _ in range(config.channels):
+            tracker, where = create_tracker(device, config.prns, config, samples_per_frame)
+            trackers.append(tracker)
+        print(f"Tracking  : {len(config.prns)} channels (early/prompt/late code, FLL then "
+              f"Costas PLL), correlations on {where}, loops on the CPU", flush=True)
+        if config.channels == 2:
+            print("Tracking  : receiver 2 the same way, for its sweeps and IQ windows", flush=True)
+    else:
+        print(f"Tracking  : off (every_nth_superframe = {nth}: the signal has gaps)",
+              flush=True)
+
+    # One subdirectory per recording (file name without extension) or per live run, so the
+    # pictures of different runs never mix: output/recording/, output/live_<date>_<time>/
+    output_dir = Path(config.output_dir) / name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Output    : {output_dir}/", flush=True)
+    if config.time_stamp and (config.write_bitmaps or config.live_view):
+        if stream is not None:
+            stamp = "UTC, from the computer's clock when the first sample arrived"
+        else:
+            start = recording_start_utc(config.file)
+            stamp = (f"UTC, from the file name: t = 0 is {start:%Y-%m-%d %H:%M:%S}" if start
+                     else "none (no date and time in the file name, gnss_YYYY-MM-DD_HH-MM-SS)")
+        print(f"Time stamp: {stamp}", flush=True)
+    # Labels, scales and separators are drawn once here; each superframe only fills stripes.
+    image = SuperframeImage(config.prns, mixer.doppler_hz, samples_per_frame,
+                            config.sample_rate_hz / CHIP_RATE_HZ, config.colormap,
+                            config.logarithmic, config.normalize_per_prn,
+                            config.max_hold_s, config.channels)
+    if device is not None:
+        # The GPU correlator keeps the superframes on the GPU; paint the picture there too
+        # (the template drawn above is copied to the GPU once).
+        image = GpuSuperframeImage(image, device)
+
+    if stream is not None:
+        # Live: do the one-off start-up work (on the GPU: compiling the kernels) on one
+        # superframe now. Otherwise the first live superframes would arrive while we are
+        # still compiling, and be dropped.
+        warm_up = stream.read_frames(config.frames_per_superframe, samples_per_frame)
+        superframes, peaks = correlator.acquire(warm_up, config.detection_threshold)
+        image.to_bgra(image.render([Receiver(superframes, peaks)]))
+
+    # Live view window (optional): the newest picture while the run goes on.
+    view = None
+    if config.live_view:
+        height, width = image.shape
+        view, message = open_live_view(width, height)
+        print(f"Live view : {message}", flush=True)
+
+    def work():
+        process(config, blocks, n_superframes, correlator, trackers, image, view, output_dir,
+                stream)
+
+    if view is None:
+        work()
+    else:
+        view.run(work)          # window in this (main) thread, processing in a worker
+
+
+def format_duration(seconds: float) -> str:
+    """42 -> '42 s', 450 -> '7.5 min', 5000 -> '1.4 h'."""
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 90 * 60:
+        return f"{seconds / 60:.1f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def print_summary(detected_dopplers, tracked_dopplers, n_done, seconds, csv_path, stream):
+    """How often each PRN was detected, at which (median) coarse Doppler, and its median
+    tracked Doppler (the superframes in which its tracking channel was locked)."""
+    print(f"\nDone in {seconds:.1f} s ({n_done:,} superframes). Log: {csv_path}")
+    if stream is not None and stream.dropped:
+        print(f"Dropped   : {stream.dropped:,} superframes arrived while the processing was "
+              f"busy (slower than real time)")
+    print(" PRN  detected    median Doppler   tracked Doppler")
+    for prn, dopplers in detected_dopplers.items():
+        median = f"{np.median(dopplers):+7.0f} Hz" if dopplers else "      -   "
+        tracked = tracked_dopplers[prn]
+        fine = f"{np.median(tracked):+9.1f} Hz" if tracked else "        -"
+        print(f" G{prn:02d}  {100 * len(dopplers) / max(1, n_done):6.1f} %    {median}    {fine}")
+
+
+def process(config, blocks, n_superframes, correlator, trackers, image, view, output_dir,
+            stream):
+    """The main loop over the superframes that `blocks` delivers, then the summary.
+    ESC/Q/closing the live view window or Ctrl-C end it early, with the summary as usual.
+    n_superframes is None for a live run without a set duration; trackers holds one Tracker
+    per receiver, none when tracking is off (time-lapse). Every receiver is searched, tracked
+    and painted; the log, the summary and the subframe search are the first receiver's."""
+    csv_path = output_dir / "detections.csv"
+    detected_dopplers = {prn: [] for prn in config.prns}
+    tracked_dopplers = {prn: [] for prn in config.prns}
+    # The verified subframe starts, held between pictures (green backdrops in the sweeps).
+    subframe_sync = SubframeSync(len(config.prns))
+    aligned = False                     # the sweeps start with a subframe (set once)
+    superframe_s = config.frames_per_superframe * CODE_PERIOD_S
+    started = time.perf_counter()
+    first_done = None                   # when the first superframe was finished
+    estimate_printed = False
+    last_print_s = -np.inf
+    n_done = 0
+    if stream is not None:
+        stream.skip_to_now()            # live: start with the freshest signal
+
+    with open(csv_path, "w", newline="") as csv_file:
+        log = csv.writer(csv_file)
+        log.writerow(["superframe", "time_s", "prn", "doppler_hz", "tracked_doppler_hz",
+                      "code_phase_chips", "metric", "detected"])
+        try:
+            for index, time_s, block in blocks:
+                if view is not None and view.closed:
+                    print("Live view : stopping early (ESC/Q, window closed or Ctrl-C)",
+                          flush=True)
+                    break
+
+                # A picture is needed for the BMP file, and for the window only when it
+                # has taken the previous one (as fast as possible, no frame-rate limit).
+                show = view is not None and view.wants_picture()
+                need_picture = config.write_bitmaps or show
+                # {prn: [bins, n]} (only needed for the picture) and {prn: Peak} of each
+                # receiver
+                acquired = [correlator.acquire(samples, config.detection_threshold,
+                                               keep_superframes=need_picture)
+                            for samples in block]
+                # Tracking: the same samples, millisecond by millisecond. {prn: tracked
+                # Doppler [Hz], or None while that channel is not locked} of each receiver
+                tracks = [tracker.track(index, samples, peaks)
+                          for tracker, samples, (_, peaks) in zip(trackers, block, acquired)]
+                peaks, tracked = acquired[0][1], tracks[0] if tracks else {}
+                n_done += 1
+                # Live only: how well the samples fill the 8-bit range, and how many
+                # superframes had to be dropped because we were too slow.
+                live = (f"level {stream.level_dbfs:5.1f} dBFS  clipped "
+                        f"{stream.clipped_percent:.1f} %  dropped {stream.dropped}"
+                        if stream is not None else "")
+                line = []
+                for prn, peak in peaks.items():
+                    fine = tracked.get(prn)
+                    log.writerow([index, f"{time_s:.3f}", prn, f"{peak.doppler_hz:.0f}",
+                                  "" if fine is None else f"{fine:.1f}",
+                                  f"{peak.code_phase_chips:.2f}", f"{peak.metric:.2f}",
+                                  int(peak.detected)])
+                    if fine is not None:
+                        tracked_dopplers[prn].append(fine)
+                    if peak.detected:
+                        detected_dopplers[prn].append(peak.doppler_hz)
+                        # The tracked Doppler (whole Hz) once the channel is locked,
+                        # else the coarse 100 Hz bin.
+                        shown_hz = fine if fine is not None else peak.doppler_hz
+                        line.append(f"G{prn:02d}({shown_hz:+.0f})")
+
+                if need_picture:
+                    # Painted once, used twice. time_s is for the max-hold of the
+                    # colour scale (steady colours from picture to picture).
+                    # The tracking history for the sweeps and IQ windows, and in it
+                    # the verified subframe starts (green backdrops in the sweeps).
+                    histories = [tracker.history() for tracker in trackers] or [None] * len(block)
+                    preambles = subframe_sync.update(*histories[0]) if trackers else None
+                    if subframe_sync.origin_ms is not None and not aligned:
+                        # Once: from now on the sweeps start with a subframe.
+                        aligned = True
+                        print(f"Subframes : sweeps aligned to the subframe start at "
+                              f"t = {subframe_sync.origin_ms / 1000:.3f} s "
+                              f"({subframe_sync.origin_count} of {len(config.prns)} "
+                              f"satellites, their starts {subframe_sync.origin_spread_ms} ms "
+                              f"apart; at most {START_SPREAD_MS} ms)", flush=True)
+                    # The UTC date and time in the top-right corner (time_stamp).
+                    start_utc = clock_start_utc(config, stream)
+                    clock_text = time_stamp_text(start_utc, time_s) if start_utc else None
+                    receivers = [Receiver(*found, history)
+                                 for found, history in zip(acquired, histories)]
+                    picture = image.render(receivers, time_s, preambles,
+                                           subframe_sync.origin_ms or 0, clock_text)
+                    if config.write_bitmaps:
+                        image.write_bmp(picture, output_dir / f"superframe_{index:06d}.bmp")
+                    if show:
+                        # Status line: superframes/s counts only the computed superframes;
+                        # "x real time" counts the signal time covered, including the
+                        # superframes every_nth_superframe jumps over (time-lapse speed).
+                        view.show(image.to_bgra(picture), index, time_s, n_done,
+                                  n_done * config.every_nth_superframe * superframe_s, live)
+
+                # One progress line per second of recording.
+                if time_s - last_print_s >= 1.0:
+                    last_print_s = time_s
+                    print(f"t={time_s:7.2f} s  {live + '  ' if live else ''}"
+                          f"detected: {' '.join(line) or '-'}", flush=True)
+
+                # Recordings: after one second of work, say how long the rest will take.
+                # The first superframe is left out of the rate: it includes one-off start-up
+                # work (on the GPU, compiling the kernel takes longer than a superframe).
+                now = time.perf_counter()
+                if first_done is None:
+                    first_done = now
+                elif stream is None and not estimate_printed and now - first_done >= 1.0:
+                    seconds_each = (now - first_done) / (n_done - 1)
+                    remaining = (n_superframes - n_done) * seconds_each
+                    print(f"Estimate  : about {format_duration(remaining)} left "
+                          f"({1 / seconds_each:.0f} superframes/s, "
+                          f"{config.every_nth_superframe * superframe_s / seconds_each:.2f}x "
+                          f"real time)", flush=True)
+                    estimate_printed = True
+        except KeyboardInterrupt:              # Ctrl-C without a window lands here
+            print("\nStopping early (Ctrl-C)", flush=True)
+
+    if stream is not None and stream.ended:
+        print(f"Live      : {stream.ended}", flush=True)
+    print_summary(detected_dopplers, tracked_dopplers, n_done, time.perf_counter() - started,
+                  csv_path, stream)
+
+
+if __name__ == "__main__":
+    main()
