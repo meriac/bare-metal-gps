@@ -1,0 +1,97 @@
+# Every GNSS on L1 in one recording: GPS, Galileo, BeiDou and GLONASS (slides 33 to 35).
+#
+# The whole workflow, in this folder:
+#
+#     make record BOARD=10.250.0.23     record, with your board's address
+#     make waterfall                    draw takes/gnss-l1.png
+#     make gnss-decode                  decode with gnss-sdr
+#
+# make record runs this, with zesdr-play from ../.venv:
+#
+#     zesdr-play -d 10.250.0.23 -c gnss-l1.toml -p takes/gnss-l1
+#
+# It is ZeSDR's own downmixer-gnss-l1.toml (../ZeSDR/host/share/) with what gnss-sdr
+# needs added: one sample rate for all files.
+#
+# The radio only receives. The antenna goes on RX1.
+
+# The board is named on the command line, with -d. This empty table tells
+# zesdr-play to set the radio up by itself.
+[server]
+
+# The radio takes in 61.44 MHz around 1582.44 MHz: all of the L1 band.
+# gain: in dB, for an active antenna.
+[radio]
+mode = "1r1t"
+rate = 61.44e6
+rx = { lo = 1582.44e6, bandwidth = 56e6, gain = 40 }
+
+# The recording's length. Satellites send their orbits slowly, and gnss-sdr needs
+# those of four satellites or more for a position. One minute was enough in our
+# tests, with a clear view of the sky, and fills 11 GB. Three minutes are safer:
+# set 180 here, for 33 GB.
+[take]
+seconds = 60
+
+# Record the downmixers' streams, a file each. gnss-sdr reads all three side by
+# side, so they need one sample rate: common_rate fills the slower two up to the
+# fastest one's 15.36 million samples a second.
+[record]
+source = "downmix"
+common_rate = true
+
+# The three downmixers. offset is where the band lies, seen from 1582.44 MHz, and
+# decimation is how many samples become one.
+
+[downmix.b1i]
+downmixer = 0
+text = "BeiDou B1I"
+channel = "rx1"
+offset = -21.36e6
+decimation = 16
+
+[downmix.l1]
+downmixer = 1
+text = "GPS L1, Galileo E1, BeiDou B1C"
+channel = "rx1"
+offset = -7.02e6
+decimation = 8
+
+[downmix.g1]
+downmixer = 2
+text = "GLONASS L1"
+channel = "rx1"
+offset = 19.26e6
+decimation = 4
+
+# Labels for the waterfall: each signal's centre and half its width, in Hz.
+
+[[waterfall.signals]]
+group = "GPS"
+name = "L1"
+centre = 1_575_420_000
+half_width = 10_230_000
+
+[[waterfall.signals]]
+group = "Galileo"
+name = "E1"
+centre = 1_575_420_000
+half_width = 12_276_000
+
+[[waterfall.signals]]
+group = "GLONASS"
+name = "G1"
+centre = 1_601_720_000
+half_width = 4_200_000
+
+[[waterfall.signals]]
+group = "BeiDou"
+name = "B1I"
+centre = 1_561_098_000
+half_width = 2_046_000
+
+[[waterfall.signals]]
+group = "BeiDou"
+name = "B1C"
+centre = 1_575_420_000
+half_width = 16_368_000

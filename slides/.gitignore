@@ -1,0 +1,7 @@
+/frames
+*.bmp
+# The FPGA example: what its tests write, and make venv's clone of the gateware
+/build
+/ZeSDR-gateware
+# The recordings of slides 33 to 37: gigabytes, and a decode holds the antenna's position
+/takes

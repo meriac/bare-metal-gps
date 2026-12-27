@@ -1,0 +1,58 @@
+[*] GTKWave's view of the downmixer's simulation by Migen's simulator:
+[*] `make gtkwave` opens it, on the file that `make migen` writes.
+[*] gtkwave-verilator.gtkw is the same view of the same run by
+[*] Verilator: only the signals' paths differ.
+[*]
+[*] Each signal is drawn as a curve (analog step, signed) two rows tall,
+[*] under a plain name. Every I is red ([color] 1) and every Q blue
+[*] ([color] 5), as in the deck's drawings.
+[*]   in      the samples that go into the downmixer: two stations
+[*]   mixed   behind the mixer: ours at 0 Hz, the other a fast ripple
+[*]   out     behind the filter: our station's slow wave, every 32nd sample
+[*]   out, with bug   the same output from the circuit with the bug put
+[*]                   in on purpose, running sums of 30 bits for 37
+[timestart] 0
+[size] 940 722
+[pos] -1 -1
+[sst_expanded] 0
+[signals_width] 150
+@8420
+[color] 1
++{I in} Pair.good_sink_payload_i0[11:0]
+@20000
+-
+@8420
+[color] 5
++{Q in} Pair.good_sink_payload_q0[11:0]
+@20000
+-
+@8420
+[color] 1
++{I mixed} Pair.good_mixed_downmixer7[16:0]
+@20000
+-
+@8420
+[color] 5
++{Q mixed} Pair.good_mixed_downmixer_y_q[16:0]
+@20000
+-
+@8420
+[color] 1
++{I out} Pair.good_source_payload_i[15:0]
+@20000
+-
+@8420
+[color] 5
++{Q out} Pair.good_source_payload_q[15:0]
+@20000
+-
+@8420
+[color] 1
++{I out, with bug} Pair.bug_source_payload_i[15:0]
+@20000
+-
+@8420
+[color] 5
++{Q out, with bug} Pair.bug_source_payload_q[15:0]
+@20000
+-
