@@ -1,0 +1,6 @@
+# Recordings stay out of the repository ...
+*.cu8
+*.cs8
+*.cs16
+# ... except the small sample that gnss_acq.conf plays (250 ms, 1 MB).
+!gnss_2026-11-11_11-24-46-2048000Hz.cu8
